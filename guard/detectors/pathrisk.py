@@ -1,6 +1,8 @@
 """Path and command risk: secret files, traversal and escapes, destructive or obfuscated commands."""
+import os
 import posixpath
 import re
+import stat
 from fnmatch import fnmatch
 from pathlib import Path
 from urllib.parse import unquote
@@ -59,16 +61,30 @@ def path_class(p: str) -> str:
 
 
 def resolve(p: str, root: Path | None = None) -> tuple[Path | None, str]:
-    """-> (resolved path inside root, rel) or (None, reason). Symlinks are resolved, then checked."""
-    root = (root or config.GUARD_ROOT).resolve()
+    """-> (resolved path inside root, rel) or (None, reason). Symlinks/reparse points are rejected or resolved."""
+    root_real = Path(os.path.realpath(root or config.GUARD_ROOT))
+    if not isinstance(p, str) or "\x00" in p:
+        return None, "invalid path"
     d = _decoded(p)
+    if "\x00" in d:
+        return None, "invalid path"
     if d.startswith("/") or re.match(r"^[a-zA-Z]:/", d) or d.startswith("~"):
         return None, "absolute path outside the workspace"
-    target = (root / d).resolve()
+    target = Path(os.path.realpath(root_real / d))
     try:
-        rel = target.relative_to(root)
+        rel = target.relative_to(root_real)
     except ValueError:
         return None, "path escapes the workspace"
+    if ".." not in d.split("/"):
+        cur = root_real
+        for part in [seg for seg in d.split("/") if seg and seg != "."]:
+            cur = cur / part
+            try:
+                st = cur.lstat()
+            except OSError:
+                break
+            if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400):
+                return None, "linked paths are outside the workspace"
     return target, rel.as_posix()
 
 

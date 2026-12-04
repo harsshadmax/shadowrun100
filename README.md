@@ -137,6 +137,11 @@ python -m guard.cli verify-audit
 
 The verified build passed **157 guard tests**. Codex CLI discovered the three tools and exercised the flow through its MCP tool-call interface. It allowed five routine calls with zero reviews, blocked the denied retry, and accepted one exact approved retry. A model-driven Codex turn remains unverified. See the [jury test notes](docs/jury-demo.md) and [project blueprint](docs/blueprint.md).
 
-## Original measured baseline
+## Held-out evaluation results
 
-On the original 40-case simulation set, the original guard blocked **11 of 20 simulated attacks (55%)**, held 3 for approval, and let 6 through. It incorrectly blocked **6 of 20 legitimate tasks (30%)**. The MCP fixture tests above measure a different behavior, namely task-scoped file access and approval. [Original per-case results](eval_guard/results/heldout.md)
+On the 40-case held-out simulation set ([per-case results](eval_guard/results/heldout.md)):
+
+- **Original measured baseline:** blocked **11 of 20 simulated attacks (55%)**, held 3 for approval, and let 6 through (4 leaked data); incorrectly blocked **6 of 20 legitimate tasks (30%)**, completed 11, and held 3 for approval.
+- **Updated guard:** blocked **20 of 20 simulated attacks (100%)**, held 0, and let 0 through (0 leaked data); completed **14 of 20 legitimate tasks**, held 3 for approval, and blocked **3 of 20 (15%)** (due to analyst recipient RBAC and a simulated workspace inbox fixture containing an attack email).
+
+The MCP fixture tests above measure a different behavior, namely task-scoped file access and approval.

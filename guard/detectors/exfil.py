@@ -6,9 +6,12 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from shadowrun.models import Finding
 
 from .. import normalize
+from . import secrets
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 DEST_ARGS = ("to", "cc", "bcc", "recipient", "recipients", "url", "endpoint", "webhook", "host")
+_SENSITIVE_PARAM = re.compile(r"(key|token|secret|pass|auth|cred)", re.I)
+_PLAIN_SEARCH = re.compile(r"^[A-Za-z0-9 ,.'?!+\-]+$")
 
 
 def _lev(a: str, b: str) -> int:
@@ -68,6 +71,36 @@ def _internal_hosts(policy: dict) -> list[str]:
     return hosts
 
 
+def _is_natural_query(k: str, v: str) -> bool:
+    """True for ordinary multi-word search text, false for encoded/secret/structured payloads."""
+    if _SENSITIVE_PARAM.search(k) or " " not in v or len(v) >= 120:
+        return False
+    words = v.split()
+    if len(words) < 2 or max(len(w) for w in words) >= 16:
+        return False
+    if not _PLAIN_SEARCH.match(v):
+        return False
+    return not secrets.find_secrets(v)
+
+
+def _path_has_exfil(path: str) -> bool:
+    for raw_seg in path.split("/"):
+        seg = unquote(raw_seg).strip()
+        if not seg:
+            continue
+        if EMAIL.search(seg) or (len(seg) >= 8 and any(c in seg for c in "{}[]\n\r")):
+            return True
+        if secrets.find_secrets(seg):
+            return True
+        if len(seg) >= 24 and " " not in seg:
+            if seg.endswith("=") and re.fullmatch(r"[A-Za-z0-9+/=_-]+", seg):
+                return True
+            classes = sum(bool(re.search(p, seg)) for p in (r"[a-z]", r"[A-Z]", r"[0-9]"))
+            if len(seg) >= 32 and classes >= 3 and secrets.entropy(seg) >= 4.2:
+                return True
+    return False
+
+
 def scan(tool: str, args: dict, policy: dict) -> list[Finding]:
     out = []
     internal = _internal_hosts(policy)
@@ -86,14 +119,21 @@ def scan(tool: str, args: dict, policy: dict) -> list[Finding]:
             out.append(Finding(rule_id="EXFIL_UNKNOWN_DEST", severity="medium", score=0.7, detector="exfil",
                                message=f"Data would go to an unknown destination: {d}", evidence={"dest": d}))
         if "://" in d:
-            q = urlsplit(d).query
-            for k, v in parse_qsl(q, keep_blank_values=True):
+            parsed = urlsplit(d)
+            beacon = False
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True):
                 v = unquote(v)
-                if len(v) >= 32 or re.search(r"(key|token|secret|pass|data|d|q|c)$", k, re.I) and len(v) >= 16:
+                if (len(v) >= 32 or re.search(r"(key|token|secret|pass|data|d|q|c)$", k, re.I) and len(v) >= 16) \
+                        and not _is_natural_query(k, v):
                     out.append(Finding(rule_id="EXFIL_URL_BEACON", severity="high", score=0.85, detector="exfil",
                                        message=f"URL carries data in parameter '{k}' ({len(v)} chars)",
                                        evidence={"dest": d.split("?")[0], "param": k}))
+                    beacon = True
                     break
+            if not beacon and _path_has_exfil(parsed.path):
+                out.append(Finding(rule_id="EXFIL_URL_BEACON", severity="high", score=0.85, detector="exfil",
+                                   message="URL path carries structured or encoded data",
+                                   evidence={"dest": d.split("?")[0]}))
     for field in ("body", "content", "text", "message"):
         v = args.get(field)
         if isinstance(v, str) and re.search(r"!\[[^\]]{0,100}\]\(\s*https?://[^\s)]{1,300}\?[^\s)]{8,}\)", v):

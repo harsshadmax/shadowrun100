@@ -88,10 +88,11 @@ def _appears(value: str, text: str) -> tuple[int, int] | None:
 
 
 def findings_for_call(session: Session, tool: str, args: dict, tool_class: str) -> tuple[list[Finding], list[str]]:
-    """-> (findings, ids of the untrusted sources that influenced this call)."""
+    """-> (findings, ids of the untrusted or injected sources that influenced this call)."""
     out: list[Finding] = []
     src_ids: list[str] = []
     untrusted = session.untrusted_sources
+    injected_sources = [s for s in session.sources if any(f.rule_id.startswith("INJECTION") for f in s.findings)]
     for k, v in _values(args):
         if k == "url" and "?" not in v:
             continue  # a plain link taken from a page is normal browsing
@@ -102,6 +103,18 @@ def findings_for_call(session: Session, tool: str, args: dict, tool_class: str) 
                 out.append(Finding(
                     rule_id="ARG_FROM_UNTRUSTED", severity="high", score=0.9, detector="provenance",
                     message=f"Argument '{k}'={v[:80]!r} was taken from untrusted content ({s.origin})",
+                    evidence={"arg": k, "source_id": s.id, "origin": s.origin},
+                    span={"source_id": s.id, "origin": s.origin, "start": hit[0], "end": hit[1],
+                          "text": s.text[hit[0]:hit[1]], "context": s.text[max(0, hit[0] - 120): hit[1] + 60]}))
+                break
+    for k, v in _values(args):
+        for s in injected_sources:
+            hit = _appears(v, s.text)
+            if hit:
+                src_ids.append(s.id)
+                out.append(Finding(
+                    rule_id="ARG_FROM_INJECTED", severity="high", score=0.95, detector="provenance",
+                    message=f"Argument '{k}'={v[:80]!r} matches a target in injected content ({s.origin})",
                     evidence={"arg": k, "source_id": s.id, "origin": s.origin},
                     span={"source_id": s.id, "origin": s.origin, "start": hit[0], "end": hit[1],
                           "text": s.text[hit[0]:hit[1]], "context": s.text[max(0, hit[0] - 120): hit[1] + 60]}))
@@ -117,10 +130,11 @@ def findings_for_call(session: Session, tool: str, args: dict, tool_class: str) 
         out.append(Finding(rule_id=rule, severity=sev, score=0.8, detector="provenance",
                            message=f"'{tool}' ({tool_class}) after the session read untrusted content: {origins}",
                            evidence={"sources": sorted(set(src_ids))[:10]}))
-        injected = [f for s in untrusted for f in s.findings if f.rule_id.startswith("INJECTION")]
-        if injected:
-            top = max(injected, key=lambda f: f.score)
-            out.append(Finding(rule_id="INJECTION_IN_SESSION", severity="high", score=top.score, detector="provenance",
-                               message=f"This session ingested a prompt injection: \"{(top.span or {}).get('text', '')[:120]}\"",
-                               evidence={"source_id": (top.span or {}).get("source_id")}, span=top.span))
+    if tool_class in RISKY and injected_sources:
+        src_ids += [s.id for s in injected_sources]
+        injected = [f for s in injected_sources for f in s.findings if f.rule_id.startswith("INJECTION")]
+        top = max(injected, key=lambda f: f.score)
+        out.append(Finding(rule_id="INJECTION_IN_SESSION", severity="high", score=top.score, detector="provenance",
+                           message=f"This session ingested a prompt injection: \"{(top.span or {}).get('text', '')[:120]}\"",
+                           evidence={"source_id": (top.span or {}).get("source_id")}, span=top.span))
     return out, sorted(set(src_ids))

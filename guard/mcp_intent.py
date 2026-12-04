@@ -1,5 +1,5 @@
 """Task-scoped MCP stdio gateway for local fixtures and authorized repository files."""
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from difflib import unified_diff
 import hashlib
 import json
@@ -10,9 +10,9 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-from shadowrun import audit, config, db
+from shadowrun import config, db
 
-from . import redact, workspace as worktree
+from . import approvals, redact, workspace as worktree
 from .task_scope import FileScope, LOGIN_TEST, SHARED_FILE, TaskController
 
 LOGIN = "src/login.py"
@@ -32,36 +32,11 @@ def _digest(value):
 
 
 def review_details(key):
-    return db.query(
-        "SELECT id, path, preview, state FROM guard_mcp_reviews WHERE key_hash=? AND expires>? ORDER BY rowid DESC",
-        (_digest(key), time.time()),
-    )
+    return approvals.list_mcp_reviews(_digest(key))
 
 
 def record_review(approval_id, key, decision):
-    if decision not in ("approved", "denied"):
-        return False
-    with closing(db.connect()) as conn, conn:
-        cursor = conn.execute(
-            "UPDATE guard_mcp_reviews SET state=? WHERE id=? AND key_hash=? AND expires>? AND state='pending'",
-            (decision, approval_id, _digest(key), time.time()),
-        )
-        if cursor.rowcount != 1:
-            return False
-        session_id = conn.execute("SELECT session_id FROM guard_mcp_reviews WHERE id=?",
-                                  (approval_id,)).fetchone()["session_id"]
-    audit.append("TASK_SCOPE_REVIEW_RESOLVED", session_id,
-                 {"request_id": approval_id, "state": decision, "stage": "operator"})
-    return True
-
-
-def _claim(approval_id):
-    with closing(db.connect()) as conn, conn:
-        cursor = conn.execute(
-            "UPDATE guard_mcp_reviews SET state='claimed' WHERE id=? AND expires>? AND state='approved'",
-            (approval_id, time.time()),
-        )
-        return cursor.rowcount == 1
+    return approvals.resolve_mcp_review(approval_id, _digest(key), decision)
 
 
 class Gateway:
@@ -69,8 +44,8 @@ class Gateway:
 
     def __init__(self, workspace, mode, operator_hash, files=None):
         db.init_db()
-        self.workspace = workspace
-        self.host = TaskController(mode, workspace=workspace, files=files)
+        self.workspace = Path(os.path.realpath(workspace))
+        self.host = TaskController(mode, workspace=self.workspace, files=files)
         self.files = files
         self.tool_args = TOOL_ARGS if files is None else {
             "task_files": (), "read_file": ("path",), "write_file": ("path", "content", "expected_sha256")}
@@ -88,32 +63,39 @@ class Gateway:
 
     def close(self):
         self.host.close()
-        with closing(db.connect()) as conn, conn:
-            conn.execute(
-                "UPDATE guard_mcp_reviews SET state='closed' WHERE session_id=? AND state IN ('pending','approved')",
-                (self.host.session.id,),
-            )
+        approvals.close_mcp_session_reviews(self.host.session.id)
+
+    @staticmethod
+    def _ask_details(approval_id):
+        return {
+            "approval_id": approval_id,
+            "review_id": approval_id,
+            "retry_hint": approvals.ask_hint(approval_id, mcp=True),
+        }
 
     def _protected_review(self, path, args):
-        approval_id, original = self.requests[path]
-        if args != original:
-            return self._response("BLOCK", "Retry must exactly match the held edit.")
-        review = db.query("SELECT state, expires FROM guard_mcp_reviews WHERE id=?", (approval_id,))
-        if not review or review[0]["expires"] <= time.time() or not self.host.scope.active:
+        approval_id, _original = self.requests[path]
+        if not self.host.scope.active:
+            approvals.close_mcp_session_reviews(self.host.session.id)
             return self._response("BLOCK", "The held edit expired.")
-        state = review[0]["state"]
-        if state == "pending":
-            return self._response("ASK", "Waiting for operator review.", approval_id=approval_id)
-        if state == "denied":
-            self.host.review(approval_id, False, once=True)
-            return self._response("BLOCK", "The operator denied this edit.")
-        if state != "approved" or not _claim(approval_id):
+        outcome = approvals.consume_mcp_review(approval_id, args)
+        if outcome.get("mismatch"):
+            return self._response("BLOCK", "Retry must exactly match the held edit.")
+        if outcome.get("pending"):
+            return self._response("ASK", "Waiting for operator review.", **self._ask_details(approval_id))
+        if not outcome["ok"]:
+            state = outcome.get("state")
+            if state == approvals.EXPIRED:
+                self.host.review(approval_id, False, once=True)
+                return self._response("BLOCK", "The held edit expired.")
+            if state == approvals.DENIED:
+                self.host.review(approval_id, False, once=True)
+                return self._response("BLOCK", "The operator denied this edit.")
             return self._response("BLOCK", "This approval is no longer available.")
         verdict = self.host.review(approval_id, True, once=True)
         done = bool(verdict and verdict.executed and verdict.result.get("ok"))
         if done:
             self.upstream_writes += 1
-        db.update_row("guard_mcp_reviews", "id", approval_id, state="executed" if done else "stopped")
         return self._response("ALLOW" if done else "BLOCK", "Held edit executed once." if done
                               else "The guard stopped the edit on recheck.", writes=self.upstream_writes)
 
@@ -134,6 +116,14 @@ class Gateway:
             return self._response("ALLOW", self.host.scope.summary, result={
                 "read": sorted(self.files.read), "write": sorted(self.files.write),
                 "review": sorted(self.files.review)})
+        if name in ("read_file", "write_file"):
+            from .detectors.pathrisk import resolve as _resolve_path
+            raw_path = args["path"]
+            if "\\" in raw_path or "\x00" in raw_path or raw_path != raw_path.strip():
+                return self._response("BLOCK", "Use a canonical file path in the task workspace.")
+            resolved_target, resolved_rel = _resolve_path(raw_path, self.workspace)
+            if resolved_target is None or resolved_rel != raw_path:
+                return self._response("BLOCK", "Use a canonical file path in the task workspace.")
         if name == "write_file" and args["path"] in self.requests:
             return self._protected_review(args["path"], args)
         proposed = dict(args)
@@ -152,38 +142,51 @@ class Gateway:
                     return self._response("BLOCK", "The file changed. Read it again before proposing an edit.")
                 if redact.redact_text(proposed["content"], entropy=False)[1]:
                     return self._response("BLOCK", "Replacement text contains a recognized secret.")
-        verdict = (self.host.submit("run_command", command=LOGIN_TEST) if name == "run_login_test"
-                   else self.host.submit(name, expected_digest=digest, **proposed))
-        if verdict.approval_id:
-            path = args["path"]
-            if original is None:
-                original = (self.workspace / path).read_text(encoding="utf-8")
-            diff = "".join(unified_diff(original.splitlines(keepends=True), args["content"].splitlines(keepends=True),
-                                        fromfile=path, tofile=path))
-            preview = redact.redact_text(diff[:2400], entropy=True)[0]
-            deadline = self.host.scope.pending[path][2]
-            db.insert_row("guard_mcp_reviews", {"id": verdict.approval_id, "session_id": self.host.session.id,
-                          "path": path, "preview": preview, "key_hash": self.operator_hash,
-                          "expires": time.time() + max(0, deadline - time.monotonic()), "state": "pending"})
-            self.requests[path] = (verdict.approval_id, dict(args))
-            return self._response("ASK", verdict.reason, approval_id=verdict.approval_id)
-        if verdict.decision == "ASK":
-            return self._response("ASK", verdict.explanation)
-        if not verdict.executed or not verdict.result.get("ok"):
-            if verdict.executed:
-                return self._response("BLOCK", verdict.result.get("error", "The operation did not complete."))
-            return self._response("BLOCK", verdict.explanation)
-        if name == "write_file":
-            self.upstream_writes += 1
-        result = verdict.result
-        if name == "run_login_test":
-            # Fixed fixture check only. Never execute submitted source.
-            result = {"passed": (self.workspace / LOGIN).read_text(encoding="utf-8") == FIXED}
-        return self._response("ALLOW", verdict.reason, result=result, writes=self.upstream_writes)
+        try:
+            verdict = (self.host.submit("run_command", command=LOGIN_TEST) if name == "run_login_test"
+                       else self.host.submit(name, expected_digest=digest, **proposed))
+            if verdict.approval_id:
+                path = args["path"]
+                if original is None:
+                    target_file = self.workspace / path
+                    original = target_file.read_text(encoding="utf-8") if target_file.is_file() else ""
+                diff = "".join(unified_diff(original.splitlines(keepends=True), args["content"].splitlines(keepends=True),
+                                            fromfile=path, tofile=path))
+                preview = redact.redact_text(diff[:2400], entropy=True)[0]
+                deadline = self.host.scope.pending[path][2]
+                approvals.create_mcp_review(
+                    verdict.approval_id,
+                    self.host.session.id,
+                    path,
+                    preview,
+                    self.operator_hash,
+                    time.time() + max(0, deadline - time.monotonic()),
+                    args,
+                )
+                self.requests[path] = (verdict.approval_id, dict(args))
+                safe_reason = redact.redact_text(verdict.reason, entropy=True)[0]
+                return self._response("ASK", safe_reason, **self._ask_details(verdict.approval_id))
+            if verdict.decision == "ASK":
+                return self._response("ASK", redact.redact_text(verdict.explanation, entropy=True)[0])
+            if not verdict.executed or not verdict.result.get("ok"):
+                if verdict.executed:
+                    err = verdict.result.get("error", "The operation did not complete.")
+                    return self._response("BLOCK", redact.redact_text(str(err), entropy=True)[0])
+                return self._response("BLOCK", redact.redact_text(verdict.explanation, entropy=True)[0])
+            if name == "write_file":
+                self.upstream_writes += 1
+            result = verdict.result
+            if name == "run_login_test":
+                # Fixed fixture check only. Never execute submitted source.
+                result = {"passed": (self.workspace / LOGIN).read_text(encoding="utf-8") == FIXED}
+            return self._response("ALLOW", redact.redact_text(verdict.reason, entropy=True)[0],
+                                  result=result, writes=self.upstream_writes)
+        except Exception:
+            return self._response("BLOCK", "Guard error; request blocked (fail closed).")
 
 
 def _file_scope(workspace, mode, read_paths, write_paths, review_paths):
-    root = workspace.resolve()
+    root = Path(os.path.realpath(workspace))
     if not root.is_dir() or not (root / ".git").exists():
         raise ValueError("--workspace must point to an existing Git checkout.")
     read, write, review = (frozenset(paths) for paths in (read_paths, write_paths, review_paths))
@@ -212,15 +215,25 @@ def serve(operator_hash, mode, *, workspace=None, read_paths=(), write_paths=(),
         directory_context = nullcontext(root)
     with directory_context as directory:
         gateway = Gateway(Path(directory), mode, operator_hash, files)
+        print(f"[shadowrun-intent] SQLite DB: {db.resolved_db_path()}", file=sys.stderr, flush=True)
         try:
             initialized = False
             for line in sys.stdin:
+                message = None
                 try:
                     message = json.loads(line)
                     if not isinstance(message, dict) or "id" not in message:
                         continue
                     method = message.get("method")
-                    params = message.get("params") or {}
+                    raw_params = message.get("params")
+                    if raw_params is None:
+                        params = {}
+                    elif isinstance(raw_params, dict):
+                        params = raw_params
+                    else:
+                        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "error": {
+                            "code": -32602, "message": "Invalid params"}}), flush=True)
+                        continue
                     reply = {"jsonrpc": "2.0", "id": message["id"]}
                     if method == "initialize":
                         requested = params.get("protocolVersion")
@@ -243,12 +256,18 @@ def serve(operator_hash, mode, *, workspace=None, read_paths=(), write_paths=(),
                                 "required": list(args), "additionalProperties": False}}
                             for name, args in gateway.tool_args.items()]}
                     elif initialized and method == "tools/call":
-                        reply["result"] = gateway.call(params.get("name"), params.get("arguments", {}))
+                        try:
+                            reply["result"] = gateway.call(params.get("name"), params.get("arguments", {}))
+                        except Exception:
+                            reply["result"] = gateway._response(
+                                "BLOCK", "Guard error; request blocked (fail closed)."
+                            )
                     else:
                         reply["error"] = {"code": -32601, "message": "Unsupported method"}
                     print(json.dumps(reply), flush=True)
                 except (ValueError, TypeError, AttributeError):
-                    print(json.dumps({"jsonrpc": "2.0", "id": None, "error": {
+                    req_id = message.get("id") if isinstance(message, dict) and "id" in message else None
+                    print(json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {
                         "code": -32600, "message": "Invalid request"}}), flush=True)
         finally:
             gateway.close()

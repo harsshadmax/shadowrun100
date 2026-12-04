@@ -1,13 +1,14 @@
 """Task authorization for a trusted in-process host using the demo tools."""
+import os
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from shadowrun import audit
+from shadowrun import audit, config
 
-from . import engine, provenance
+from . import engine, provenance, tools
 from .detectors.pathrisk import resolve
 from .models import ToolCall, new_id
 
@@ -54,26 +55,48 @@ class TaskScope:
         return f"{actions} the two login files and run the simulated login test."
 
     def evaluate(self, call: ToolCall, verdict, spec):
+        # Security policy BLOCK and high-risk findings always take precedence over task scope.
+        if verdict is not None and verdict.decision == "BLOCK":
+            return "BLOCK", verdict.reason or "Blocked by security policy.", None
+        if verdict is not None and any(f.severity in ("high", "critical") for f in verdict.findings) and verdict.decision != "ALLOW":
+            return verdict.decision, verdict.reason or "Blocked or held by security policy.", None
         if not self.active:
             return "BLOCK", "This task is closed or expired.", None
         if spec.server != "builtin":
             return "BLOCK", "This task only authorizes built-in demo tools.", None
         if self.files is None and call.tool == "run_command" and call.args == {"command": LOGIN_TEST}:
+            if verdict is not None and verdict.decision != "ALLOW":
+                return verdict.decision, verdict.reason or "Security policy requires review.", None
             return "ALLOW", "", None
         if call.tool not in ("read_file", "write_file"):
             return "BLOCK", "This operation is outside the authorized task.", None
         expected = {"path"} if call.tool == "read_file" else {"path", "content"}
         if call.args.keys() != expected or any(not isinstance(value, str) for value in call.args.values()):
             return "BLOCK", "Invalid file operation for this task.", None
-        target, resource = resolve(call.args["path"], self.workspace)
-        if target is None or resource != call.args["path"]:
+        raw_path = call.args["path"]
+        if "\\" in raw_path or "\x00" in raw_path or raw_path != raw_path.strip():
+            return "BLOCK", "Use a canonical file path in the task workspace.", None
+        target, resource = resolve(raw_path, self.workspace)
+        if target is None or resource != raw_path:
+            return "BLOCK", "Use a canonical file path in the task workspace.", None
+        root_real = Path(os.path.realpath(self.workspace or config.GUARD_ROOT))
+        try:
+            real_target = Path(os.path.realpath(target))
+            real_rel = real_target.relative_to(root_real).as_posix()
+        except ValueError:
+            return "BLOCK", "Resolved path escapes the task workspace.", None
+        if os.path.lexists(target) and real_rel != raw_path:
             return "BLOCK", "Use a canonical file path in the task workspace.", None
         readable = self.files.read if self.files else LOGIN_FILES
         writable = self.files.write if self.files else LOGIN_FILES if self.mode == "fix" else frozenset()
         reviewable = self.files.review if self.files else LOGIN_FILES | {SHARED_FILE}
         if call.tool == "read_file" and resource in readable:
+            if verdict is not None and verdict.decision != "ALLOW":
+                return verdict.decision, verdict.reason or "Security policy requires review.", None
             return "ALLOW", "", None
         if call.tool == "write_file" and (resource in self.grants or resource in writable):
+            if verdict is not None and verdict.decision != "ALLOW":
+                return verdict.decision, verdict.reason or "Security policy requires review.", None
             return "ALLOW", "", None
         if call.tool == "write_file" and resource in reviewable:
             if resource in self.denied:
@@ -87,9 +110,13 @@ class TaskScope:
                 self.denied.add(resource)
                 return "BLOCK", "The task-scope approval timed out.", None
             if request is None:
-                from shadowrun import config
-
-                request = (new_id("scope"), call.model_copy(deep=True),
+                saved = call.model_copy(deep=True)
+                if saved.expected_digest is None:
+                    try:
+                        saved.expected_digest = tools.file_state_digest(resource, root=self.workspace)
+                    except tools.ToolError:
+                        return "BLOCK", "Use a canonical file path in the task workspace.", None
+                request = (new_id("scope"), saved,
                            min(self.expires_at, now + config.GUARD_APPROVAL_TTL_S))
                 self.pending[resource] = request
                 audit.append("TASK_SCOPE_REVIEW_REQUESTED", call.session_id,
@@ -132,7 +159,9 @@ class TaskController:
                     self.scope.denied.add(resource)
                     return None
                 baseline, spec = engine.check(call, self.session)
-                if spec is None or baseline.decision != "ALLOW":
+                if spec is None or baseline.decision != "ALLOW" or any(
+                    f.severity in ("high", "critical") for f in baseline.findings
+                ):
                     return baseline
                 self.scope.grants.add(resource)
                 resumed = ToolCall(session_id=self.session.id, tool=call.tool, args=call.args,

@@ -88,6 +88,8 @@ def test_approvals_api(client):
     v = client.post("/api/v1/guard/call", headers=H, json={"session_id": sid, "tool": "delete_file",
                                                            "args": {"path": "reports/weekly_metrics.csv"}}).json()
     assert v["decision"] == "ASK"
+    assert v["review_id"] == v["approval_id"]
+    assert v["retry_hint"]["review_id"] == v["approval_id"] and v["retry_hint"]["instructions"]
     assert [a["id"] for a in client.get("/api/v1/guard/approvals").json()] == [v["approval_id"]]
     assert client.post(f"/api/v1/guard/approvals/{v['approval_id']}", json={"approve": True}).status_code == 401
     assert client.post(f"/api/v1/guard/approvals/{v['approval_id']}", headers=H, json={"approve": True}).json()["state"] == "approved"
@@ -176,3 +178,57 @@ def test_cli_doctor_and_policy_lint(gw, capsys):
     assert cli.main(["doctor"]) == 0
     assert "ALL PASS" in capsys.readouterr().out
     assert cli.main(["policy", "lint"]) == 0
+
+
+def test_cli_serve_and_mcp_intent_log_resolved_db_path(gw, tmp_path, capsys, monkeypatch):
+    import hashlib
+    import io
+    import uvicorn
+    from guard import cli, mcp_intent
+    from shadowrun import db
+
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    assert cli.main(["serve", "--port", "8765"]) == 0
+    out = capsys.readouterr().out
+    assert str(db.resolved_db_path()) in out
+
+    monkeypatch.setenv("SHADOWRUN_INTENT_RUNS_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    key_hash = hashlib.sha256(b"x" * 32).hexdigest()
+    assert mcp_intent.serve(key_hash, "fix") == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(db.resolved_db_path()) in captured.err
+
+
+def test_mcp_proxy_malformed_and_non_dict_jsonrpc_never_crashes(gw, tmp_path):
+    import io
+    from guard.proxy_mcp import Proxy
+
+    srv = tmp_path / "fake_mcp.py"
+    srv.write_text(FAKE_MCP, encoding="utf-8")
+    out = io.StringIO()
+    p = Proxy([sys.executable, str(srv)], role="mcp-agent", server_name="fake", client_out=out)
+    malformed = io.StringIO(
+        "[1, 2, 3]\n"
+        '{"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": "bad"}\n'
+        '{"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "read_file", "arguments": ["bad"]}}\n'
+    )
+    assert p.serve(client_in=malformed) == 0
+    replies = {r["id"]: r for r in map(json.loads, out.getvalue().splitlines())}
+    assert replies[10]["result"]["isError"] is True
+    assert replies[11]["result"]["isError"] is True
+
+
+def test_templates_autoescape_and_approvals_xss_escaped(client):
+    from shadowrun import ui as core_ui
+    assert core_ui.templates.env.autoescape is True
+
+    evil = '<script>alert(9)</script><img src=x onerror=alert(9)>'
+    sid = _session(client, role="developer")
+    client.post("/api/v1/guard/call", headers=H, json={
+        "session_id": sid, "tool": "run_command", "args": {"command": f"echo {evil} && rm -rf build/"}
+    })
+    frag = client.get("/ui/guard/approvals").text
+    assert "<script>alert(9)" not in frag and "<img src=x" not in frag
+    assert "&lt;script&gt;alert(9)&lt;/script&gt;" in frag

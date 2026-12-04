@@ -26,7 +26,11 @@ def redact(obj):
     if isinstance(obj, dict):
         acc, out = [], {}
         for k, v in obj.items():
-            out[k], r = redact(v)
+            rk = k
+            if isinstance(k, str):
+                rk, kr = redact_text(k)
+                acc += kr
+            out[rk], r = redact(v)
             acc += r
         return out, acc
     if isinstance(obj, (list, tuple)):

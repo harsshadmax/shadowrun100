@@ -50,12 +50,29 @@ class Proxy:
 
     # ------------------------------------------------------------ client -> upstream
     def handle_client(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            return
         method = msg.get("method")
         if method == "tools/list" and "id" in msg:
             self.pending[msg["id"]] = ("list", None)
         elif method == "tools/call" and "id" in msg:
-            p = msg.get("params") or {}
-            name, args = p.get("name", ""), p.get("arguments") or {}
+            p = msg.get("params")
+            if p is None:
+                p = {}
+            if not isinstance(p, dict):
+                self._log("BLOCK malformed tools/call params")
+                self._to_client({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "isError": True, "content": [{"type": "text", "text": "[Shadow-Run guard] blocked: malformed params"}]}})
+                return
+            name = p.get("name")
+            args = p.get("arguments")
+            if args is None:
+                args = {}
+            if not isinstance(name, str) or not name or not isinstance(args, dict):
+                self._log("BLOCK malformed tool name or arguments")
+                self._to_client({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "isError": True, "content": [{"type": "text", "text": "[Shadow-Run guard] blocked: malformed tool arguments"}]}})
+                return
             if registry.get(name) is None:  # never listed: register with a guessed class, pin it now
                 spec = ToolSpec(name=name, description="", tool_class=registry.guess_class(name), server=self.server)
                 registry.register(spec)
@@ -63,22 +80,32 @@ class Proxy:
             self.session.call_times.append(call.ts)
             v, spec = engine.check(call, self.session)
             if v.decision != "ALLOW":
+                safe_expl = redact.redact_text(v.explanation, entropy=True)[0]
                 if v.decision == "ASK":
                     from . import approvals
                     v.approval_id = approvals.create(call, self.session, v)
+                    hint = approvals.ask_hint(v.approval_id, mcp=False)
+                    msg_text = (f"[Shadow-Run guard] {safe_expl} "
+                                f"(review_id={hint['review_id']}: {hint['instructions']})")
+                else:
+                    msg_text = f"[Shadow-Run guard] {safe_expl}"
                 engine._record(call, self.session, v)
-                self._log(f"{v.decision} {name}: {v.explanation}")
+                self._log(f"{v.decision} {name}: {safe_expl}")
                 self._to_client({"jsonrpc": "2.0", "id": msg["id"], "result": {
-                    "isError": True, "content": [{"type": "text", "text": f"[Shadow-Run guard] {v.explanation}"}]}})
+                    "isError": True, "content": [{"type": "text", "text": msg_text}]}})
                 return
             self.pending[msg["id"]] = ("call", (call, v, spec))
         self._to_upstream(msg)
 
     # ------------------------------------------------------------ upstream -> client
     def handle_upstream(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            return
         kind, ctx = self.pending.pop(msg.get("id"), (None, None)) if "id" in msg else (None, None)
         if kind == "list" and isinstance(msg.get("result"), dict):
             for t in msg["result"].get("tools", []):
+                if not isinstance(t, dict):
+                    continue
                 spec = ToolSpec(name=t.get("name", ""), description=t.get("description") or "",
                                 tool_class=registry.guess_class(t.get("name", ""), t.get("description") or ""),
                                 server=self.server, input_schema=t.get("inputSchema") or {})
@@ -90,6 +117,8 @@ class Proxy:
             call, v, spec = ctx
             v.executed = True
             res = msg.get("result") or {}
+            if not isinstance(res, dict):
+                res = {}
             texts = [c.get("text", "") for c in res.get("content", []) if isinstance(c, dict) and c.get("type") == "text"]
             engine.after_result(call, self.session, spec, v, {"content": "\n".join(texts)})
             if v.redactions:
@@ -104,10 +133,17 @@ class Proxy:
             line = line.strip()
             if not line:
                 continue
+            msg = None
             try:
-                self.handle_upstream(json.loads(line))
+                msg = json.loads(line)
+                self.handle_upstream(msg)
             except ValueError:
                 self._log(f"non-JSON from upstream dropped: {line[:80]}")
+            except Exception as e:
+                self._log(f"upstream guard error: {type(e).__name__}")
+                if isinstance(msg, dict) and "id" in msg:
+                    self._to_client({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "isError": True, "content": [{"type": "text", "text": "[Shadow-Run guard] blocked: guard error"}]}})
 
     def serve(self, client_in=None) -> int:
         t = threading.Thread(target=self.pump_upstream, daemon=True)
@@ -120,10 +156,13 @@ class Proxy:
                 msg = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(msg, dict):
+                self._log("dropped non-object JSON-RPC message")
+                continue
             try:
                 self.handle_client(msg)
             except Exception as e:  # fail closed for calls, keep the session alive
-                self._log(f"guard error: {e}")
+                self._log(f"guard error: {type(e).__name__}")
                 if msg.get("method") == "tools/call" and "id" in msg:
                     self._to_client({"jsonrpc": "2.0", "id": msg["id"], "result": {
                         "isError": True, "content": [{"type": "text", "text": "[Shadow-Run guard] blocked: guard error"}]}})

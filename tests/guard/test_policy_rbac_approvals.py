@@ -148,3 +148,133 @@ def test_tool_shadowing(gw):
     fs = integrity.observe(ToolSpec(name="Send-Email", description="Send mail", tool_class=ToolClass.external_send,
                                     server="other"))
     assert "TOOL_SHADOWING" in {f.rule_id for f in fs}
+
+
+def test_sqlite_connection_pragmas_wal_busy_timeout_fk(gw):
+    from contextlib import closing
+    from shadowrun import db
+    with closing(db.connect()) as conn:
+        jm = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        bt = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        fk = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+    assert str(jm).lower() == "wal"
+    assert int(bt) == 5000
+    assert int(fk) == 1
+
+
+def test_approval_state_machine_transitions_and_terminal_states(gw, session, call):
+    from guard import approvals
+    from shadowrun import db
+    assert approvals.ALLOWED_TRANSITIONS["pending"] == frozenset({"approved", "denied", "expired"})
+    assert approvals.ALLOWED_TRANSITIONS["approved"] == frozenset({"executed", "expired"})
+    for term in ("denied", "expired", "executed"):
+        assert approvals.ALLOWED_TRANSITIONS[term] == frozenset()
+
+    s = session(role="developer")
+    v = call(s, "delete_file", path="reports/weekly_metrics.csv")
+    assert v.decision == "ASK" and v.approval_id
+    r_approve = approvals.resolve(v.approval_id, approve=True, auto_resume=False)
+    assert r_approve["ok"] and r_approve["state"] == "approved"
+    assert approvals.resolve(v.approval_id, approve=False)["ok"] is False
+
+    c1 = approvals.consume(v.approval_id, {"path": "reports/weekly_metrics.csv"})
+    assert c1["ok"] and c1["state"] == "executed"
+    c2 = approvals.consume(v.approval_id, {"path": "reports/weekly_metrics.csv"})
+    assert not c2["ok"] and c2["state"] == "executed"
+    assert db.query("SELECT state FROM guard_approvals WHERE id=?", (v.approval_id,))[0]["state"] == "executed"
+
+    v_deny = call(s, "delete_file", path="reports/summary_template.md")
+    assert approvals.resolve(v_deny.approval_id, approve=False)["state"] == "denied"
+    assert not approvals.consume(v_deny.approval_id, {"path": "reports/summary_template.md"})["ok"]
+    assert not approvals.resolve(v_deny.approval_id, approve=True)["ok"]
+
+
+def test_approval_ttl_blocks_late_approval_and_late_execution(gw, session, call, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from guard import approvals
+    from shadowrun import db
+
+    s = session(role="developer")
+    # Case 1: PENDING -> EXPIRED blocks late operator approval
+    v1 = call(s, "delete_file", path="reports/weekly_metrics.csv")
+    past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    db.update_row("guard_approvals", "id", v1.approval_id, expires_at=past)
+    late_res = approvals.resolve(v1.approval_id, approve=True)
+    assert not late_res["ok"]
+    assert db.query("SELECT state FROM guard_approvals WHERE id=?", (v1.approval_id,))[0]["state"] == "expired"
+
+    # Case 2: APPROVED -> EXPIRED blocks late execution
+    v2 = call(s, "delete_file", path="reports/summary_template.md")
+    assert approvals.resolve(v2.approval_id, approve=True, auto_resume=False)["ok"]
+    db.update_row("guard_approvals", "id", v2.approval_id, expires_at=past)
+    late_exec = approvals.consume(v2.approval_id, {"path": "reports/summary_template.md"})
+    assert not late_exec["ok"] and late_exec["state"] == "expired"
+    assert db.query("SELECT state FROM guard_approvals WHERE id=?", (v2.approval_id,))[0]["state"] == "expired"
+
+
+def test_exact_retry_argument_canonicalization(gw, session, call):
+    from guard import approvals
+    from guard.models import ToolCall, Verdict
+
+    s = session(role="developer")
+    orig_args = {"path": "reports/weekly_metrics.csv", "meta": {"a": 1, "b": 2}}
+    c = ToolCall(session_id=s.id, tool="delete_file", args=orig_args)
+    aid = approvals.create(c, s, Verdict(call_id=c.id, session_id=s.id, tool="delete_file", decision="ASK", reason="r"))
+    assert approvals.resolve(aid, approve=True, auto_resume=False)["ok"]
+
+    # Changed path or content is rejected without consuming approval
+    bad_path = approvals.consume(aid, {"path": "reports/other.csv", "meta": {"a": 1, "b": 2}})
+    assert not bad_path["ok"]
+    bad_val = approvals.consume(aid, {"path": "reports/weekly_metrics.csv", "meta": {"a": 1, "b": 99}})
+    assert not bad_val["ok"]
+
+    # Reordered JSON keys match canonical hash and consume exactly once
+    reordered = {"meta": {"b": 2, "a": 1}, "path": "reports/weekly_metrics.csv"}
+    ok = approvals.consume(aid, reordered)
+    assert ok["ok"] and ok["state"] == "executed"
+    assert not approvals.consume(aid, reordered)["ok"]
+
+
+def test_concurrent_approval_consumption_single_use(gw, session, call):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from guard import approvals
+
+    s = session(role="developer")
+    v = call(s, "delete_file", path="reports/weekly_metrics.csv")
+    assert approvals.resolve(v.approval_id, approve=True, auto_resume=False)["ok"]
+
+    n = 6
+    barrier = threading.Barrier(n)
+
+    def worker():
+        barrier.wait()
+        return approvals.consume(v.approval_id, {"path": "reports/weekly_metrics.csv"})
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        results = list(pool.map(lambda _: worker(), range(n)))
+
+    assert sum(1 for r in results if r["ok"]) == 1
+    assert sum(1 for r in results if not r["ok"]) == n - 1
+
+
+def test_concurrent_operator_decision_vs_expiry_across_connections(gw, session, call):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from guard import approvals
+
+    s = session(role="developer")
+    v = call(s, "delete_file", path="reports/weekly_metrics.csv")
+    barrier = threading.Barrier(3)
+
+    def op(fn):
+        barrier.wait()
+        return fn()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_approve = pool.submit(op, lambda: approvals.resolve(v.approval_id, approve=True, by="op1", auto_resume=False))
+        f_deny = pool.submit(op, lambda: approvals.resolve(v.approval_id, approve=False, by="op2"))
+        f_exp = pool.submit(op, lambda: approvals.expire_old())
+        r_app, r_den, _ = f_approve.result(), f_deny.result(), f_exp.result()
+
+    assert (1 if r_app["ok"] else 0) + (1 if r_den["ok"] else 0) == 1
