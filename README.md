@@ -145,3 +145,9 @@ On the 40-case held-out simulation set ([per-case results](eval_guard/results/he
 - **Updated guard:** blocked **20 of 20 simulated attacks (100%)**, held 0, and let 0 through (0 leaked data); completed **14 of 20 legitimate tasks**, held 3 for approval, and blocked **3 of 20 (15%)** (due to analyst recipient RBAC and a simulated workspace inbox fixture containing an attack email).
 
 The MCP fixture tests above measure a different behavior, namely task-scoped file access and approval.
+
+## Contributors
+
+- **Rakshanaa B** ([@rakshanaa25](https://github.com/rakshanaa25)) improved prompt-injection detection and checks for secrets, unsafe file paths, and suspicious data transfers in [PR #1](https://github.com/harsshadmax/shadowrun100/pull/1). She also added transactional approval tracking, exact-argument checks for retries, and checks that stop an approved edit if the file has changed.
+
+See [CONTRIBUTORS.md](CONTRIBUTORS.md) for the full contributor list.
