@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Intent Firewall · Shadow-Run{% endblock %}
+{% block main %}
+<section class="intro">
+  <h1>Intent Firewall</h1>
+  <p class="muted">Fix a simulated login test, then decide whether the assistant can edit the shared authentication file.</p>
+</section>
+<section id="intent-demo" class="card wide">
+  <button id="intent-start" class="btn primary" type="button">Run login fix</button>
+  <p id="intent-error" class="error" role="alert" hidden></p>
+  <div id="intent-results" hidden>
+    <h2>Login fix</h2>
+    <p id="intent-scope" class="muted"></p>
+    <p id="intent-routine-summary" role="status"></p>
+    <ol id="intent-routine" class="tx"></ol>
+    <h2>Shared-file edit</h2>
+    <p id="intent-baseline" class="muted"></p>
+    <p id="intent-review-state" role="status"></p>
+    <div id="intent-review" class="row-btns" hidden>
+      <button id="intent-approve" class="btn primary" type="button">Approve</button>
+      <button id="intent-deny" class="btn ghost" type="button">Deny</button>
+    </div>
+  </div>
+</section>
+<section id="mcp-intent" class="card wide">
+  <h2>Live MCP reviews</h2>
+  <form id="mcp-intent-form" class="whatif">
+    <label class="grow">Operator key <input id="mcp-intent-key" type="password" autocomplete="off" required></label>
+    <button class="btn ghost" type="submit">Load MCP reviews</button>
+  </form>
+  <p id="mcp-intent-status" role="status"></p>
+  <div id="mcp-intent-items"></div>
+</section>
+{% endblock %}
