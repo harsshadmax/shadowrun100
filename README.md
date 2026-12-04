@@ -4,7 +4,13 @@ Shadow-Run is Team Akrasia’s live security guard for AI assistants and their t
 
 ## Submission status
 
-This repository contains the working Shadow-Run hackathon MVP. The local dashboard, MCP approval flow, and repository mode are implemented. A signed-in model-driven Codex turn remains unverified.
+**60% complete for the hackathon MVP** (3 of 5 milestones). This is a project progress estimate. The measured guard results are listed under [Original measured baseline](#original-measured-baseline).
+
+- [x] Local security guard and dashboard with allow, block, and human review decisions.
+- [x] Local MCP demo with zero routine approvals and a shared-file edit that can be denied or approved for one exact retry.
+- [x] Repository mode with scoped file access and checks for stale edits.
+- [ ] Validate the workflow end to end in a signed-in Codex session across representative coding tasks.
+- [ ] Harden and validate how third-party MCP servers and skills are installed and run.
 
 Source snapshot: [`ai-guard-3.0` at `96356f7`](https://github.com/harsshadmax/ai-guard-3.0/commit/96356f7ff8b3a0f69351f96d5c5b570c0b27de78).
 
