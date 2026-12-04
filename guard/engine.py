@@ -43,16 +43,20 @@ def events_since(last_id: int) -> list[dict]:
 # ------------------------------------------------------------------ explanation for humans
 def _quote(span: dict | None, n: int = 200) -> str:
     t = ((span or {}).get("context") or (span or {}).get("text") or "").strip()
+    t = redact.redact_text(t, entropy=True)[0]
     t = t[:n] + ("…" if len(t) > n else "")
     return t.rstrip(" .")
+
+
 def explain(v: Verdict, call: ToolCall, session: Session) -> str:
     if v.decision == "ALLOW":
         return f"Allowed {call.tool}."
     ids = v.rule_ids
-    target = call.args.get("to") or call.args.get("path") or call.args.get("url") or call.args.get("command") \
+    raw_target = call.args.get("to") or call.args.get("path") or call.args.get("url") or call.args.get("command") \
         or call.args.get("sql") or ""
+    safe_target = redact.redact_text(str(raw_target), entropy=True)[0] if raw_target else ""
     head = f"{'Blocked' if v.decision == 'BLOCK' else 'Needs your approval'}: {call.tool}" + \
-           (f" → {str(target)[:80]}" if target else "") + "."
+           (f" → {safe_target[:80]}" if safe_target else "") + "."
     why = []
     inj = next((f for f in v.findings if f.rule_id == "INJECTION_IN_SESSION"), None)
     if inj and inj.span:
@@ -77,10 +81,10 @@ def explain(v: Verdict, call: ToolCall, session: Session) -> str:
     if ids & {"DESTRUCTIVE_COMMAND", "OBFUSCATED_COMMAND"}:
         why.append("The command is destructive or obfuscated.")
     if not why:
-        why.append(v.reason)
+        why.append(redact.redact_text(v.reason, entropy=True)[0])
     tail = " The guard stopped it before it ran." if v.decision == "BLOCK" else \
         " Nothing has run yet; approve or deny it in the dashboard."
-    return f"{head} {' '.join(why)}{tail}"
+    return redact.redact_text(f"{head} {' '.join(why)}{tail}", entropy=False)[0]
 
 
 # ------------------------------------------------------------------ core
@@ -121,27 +125,38 @@ def _arg_injection(call: ToolCall) -> list[Finding]:
 def check(call: ToolCall, session: Session) -> tuple[Verdict, object]:
     """Decide without executing. -> (verdict, spec or None)."""
     t0 = time.perf_counter()
-    spec = registry.get(call.tool)
-    if spec is None:
-        f = Finding(rule_id="UNKNOWN_TOOL", severity="high", detector="engine", message=f"Unknown tool {call.tool!r}")
-        d = policy.decide_call([f], {"tool": call.tool}, load_guard_policy())
-        return Verdict(call_id=call.id, session_id=session.id, tool=call.tool, decision=d.decision, reason=d.reason,
-                       matched_rules=d.matched_rules, findings=[f], latency_ms=(time.perf_counter() - t0) * 1000,
-                       taint=session.taint.value), None
+    spec = None
     try:
+        spec = registry.get(call.tool)
         pol = load_guard_policy()
+        if spec is None:
+            f = Finding(rule_id="UNKNOWN_TOOL", severity="high", detector="engine",
+                        message=f"Unknown tool {call.tool!r}")
+            d = policy.decide_call([f], {"tool": call.tool}, pol)
+            safe_reason = redact.redact_text(d.reason, entropy=True)[0]
+            v = Verdict(call_id=call.id, session_id=session.id, tool=call.tool, decision=d.decision,
+                        reason=safe_reason, matched_rules=d.matched_rules, findings=[f],
+                        latency_ms=(time.perf_counter() - t0) * 1000, taint=session.taint.value)
+            v.explanation = explain(v, call, session)
+            return v, None
         found, ctx, src_ids = _findings(call, session, spec, pol)
         d = policy.decide_call(found, ctx, pol)
+        safe_reason = redact.redact_text(d.reason, entropy=True)[0]
+        v = Verdict(call_id=call.id, session_id=session.id, tool=call.tool, decision=d.decision, reason=safe_reason,
+                    matched_rules=d.matched_rules, findings=found, latency_ms=(time.perf_counter() - t0) * 1000,
+                    taint=session.taint.value, tool_class=ctx.get("tool_class", ""), source_ids=src_ids)
+        v.explanation = explain(v, call, session)
+        return v, spec
     except Exception as e:  # fail closed
-        found, ctx, src_ids = [Finding(rule_id="GUARD_ERROR", severity="high", detector="engine",
-                                       message=f"{type(e).__name__}: {e}")], {"tool_class": spec.tool_class.value}, []
-        d = policy.Decision(decision="BLOCK", matched_rules=[], findings=found, error=True,
-                            reason=f"Guard error ({type(e).__name__}); blocked (fail closed).")
-    v = Verdict(call_id=call.id, session_id=session.id, tool=call.tool, decision=d.decision, reason=d.reason,
-                matched_rules=d.matched_rules, findings=found, latency_ms=(time.perf_counter() - t0) * 1000,
-                taint=session.taint.value, tool_class=ctx.get("tool_class", ""), source_ids=src_ids)
-    v.explanation = explain(v, call, session)
-    return v, spec
+        err_msg = redact.redact_text(str(e), entropy=True)[0]
+        found = [Finding(rule_id="GUARD_ERROR", severity="high", detector="engine",
+                         message=f"{type(e).__name__}: {err_msg}")]
+        reason = f"Guard error ({type(e).__name__}); blocked (fail closed)."
+        v = Verdict(call_id=call.id, session_id=session.id, tool=call.tool, decision="BLOCK", reason=reason,
+                    explanation=reason, matched_rules=[], findings=found,
+                    latency_ms=(time.perf_counter() - t0) * 1000, taint=session.taint.value,
+                    tool_class=spec.tool_class.value if spec else "", source_ids=[])
+        return v, spec
 
 
 def _execute(call: ToolCall, session: Session, spec, v: Verdict) -> None:
@@ -155,11 +170,18 @@ def _execute(call: ToolCall, session: Session, spec, v: Verdict) -> None:
             else:
                 raise ToolError("Tool is unavailable in repository mode")
         elif session.workspace is None:
-            res = spec.executor(**call.args)
+            if spec.executor is tools.write_file:
+                res = tools.write_workspace_file(**call.args, root=None, expected_digest=call.expected_digest)
+            elif spec.executor is tools.delete_file:
+                res = tools.delete_file(**call.args, expected_digest=call.expected_digest)
+            else:
+                res = spec.executor(**call.args)
         else:
-            executor = {tools.read_file: tools.read_workspace_file, tools.write_file: tools.write_workspace_file}
-            if spec.executor in executor:
-                res = executor[spec.executor](**call.args, root=session.workspace)
+            if spec.executor is tools.read_file:
+                res = tools.read_workspace_file(**call.args, root=session.workspace)
+            elif spec.executor is tools.write_file:
+                res = tools.write_workspace_file(**call.args, root=session.workspace,
+                                                 expected_digest=call.expected_digest)
             elif spec.executor is tools.run_command:
                 res = spec.executor(**call.args)
             else:
@@ -176,15 +198,27 @@ def _execute(call: ToolCall, session: Session, spec, v: Verdict) -> None:
 
 def after_result(call: ToolCall, session: Session, spec, v: Verdict, res) -> None:
     """Scan what the tool returned before the model sees it: secrets are redacted, content is registered."""
+    if isinstance(res, dict) and isinstance(res.get("error"), str):
+        safe_err, err_red = redact.redact_text(res["error"], entropy=True)
+        if err_red:
+            res = {**res, "error": safe_err}
     text = res.get("content") if isinstance(res, dict) else res if isinstance(res, str) else None
-    if session.guard_on:
-        if isinstance(text, str) and text:
+    if session.guard_on and isinstance(text, str) and text:
+        try:
             v.post_findings += secrets.scan_result(text)
-            red_text, red = redact.redact_text(text, entropy=False)
-            if red:
-                v.redactions += red
-                res = {**res, "content": red_text} if isinstance(res, dict) else red_text
-                audit.append("REDACTION_APPLIED", session.id, {"call_id": call.id, "redactions": red[:20]})
+        except Exception as e:
+            err_msg = redact.redact_text(str(e), entropy=True)[0]
+            v.post_findings.append(Finding(rule_id="GUARD_ERROR", severity="high", detector="engine",
+                                           message=f"{type(e).__name__}: {err_msg}"))
+            if v.decision == "ALLOW":
+                v.decision = "BLOCK"
+                v.reason = v.explanation = "Guard post-scan error; blocked (fail closed)."
+        red_text, red = redact.redact_text(text, entropy=False)
+        if red:
+            v.redactions += red
+            res = {**res, "content": red_text} if isinstance(res, dict) else red_text
+            audit.append("REDACTION_APPLIED", session.id, {"call_id": call.id, "redactions": red[:20]})
+        try:
             pol = load_guard_policy()
             src = provenance.register_source(session, _origin(call), text,
                                              registry.result_trust(spec, call.args, pol, root=session.workspace))
@@ -197,6 +231,13 @@ def after_result(call: ToolCall, session: Session, spec, v: Verdict, res) -> Non
                                "title": "Prompt injection detected in content",
                                "message": f"{_origin(call)} contains instructions aimed at the assistant.{excerpt} "
                                           "Risky actions in this session are now restricted."})
+        except Exception as e:
+            err_msg = redact.redact_text(str(e), entropy=True)[0]
+            v.post_findings.append(Finding(rule_id="GUARD_ERROR", severity="high", detector="engine",
+                                           message=f"{type(e).__name__}: {err_msg}"))
+            if v.decision == "ALLOW":
+                v.decision = "BLOCK"
+                v.reason = v.explanation = "Guard post-scan error; blocked (fail closed)."
     v.result = res
 
 
@@ -218,16 +259,18 @@ def _record(call: ToolCall, session: Session, v: Verdict, *, task_bound: bool = 
     args_red = _audit_args(call, task_bound=task_bound)
     session.history.append({"tool": call.tool, "tool_class": v.tool_class, "decision": v.decision, "ts": call.ts,
                             "path_class": next((pathrisk.path_class(p) for p in pathrisk.paths_in(call.args)), None)})
+    safe_reason = redact.redact_text(v.explanation or v.reason, entropy=True)[0]
     db.insert_row("guard_calls", {
         "id": call.id, "session_id": session.id, "created_at": db.now_iso(), "tool": call.tool,
         "tool_class": v.tool_class, "args_redacted_json": args_red, "taint": v.taint, "source_ids_json": v.source_ids,
-        "decision": v.decision, "reason": v.explanation or v.reason, "matched_rules_json": v.matched_rules,
+        "decision": v.decision, "reason": safe_reason, "matched_rules_json": v.matched_rules,
         "latency_ms": round(v.latency_ms, 3), "executed": 1 if v.executed else 0,
         "guard_on": 1 if session.guard_on else 0})
     rows = [{"call_id": call.id, "source_id": (f.span or {}).get("source_id"), "session_id": session.id,
              "rule_id": f.rule_id, "severity": f.severity, "score": f.score, "detector": f.detector,
-             "message": f.message, "span_json": None if session.repository_mode else f.span,
-             "evidence_json": None if session.repository_mode else f.evidence}
+             "message": redact.redact_text(f.message, entropy=True)[0],
+             "span_json": None if session.repository_mode else redact.redact(f.span)[0],
+             "evidence_json": None if session.repository_mode else redact.redact(f.evidence)[0]}
             for f in v.findings + v.post_findings]
     for r in rows:
         db.insert_row("guard_findings", r)
@@ -264,7 +307,11 @@ def guard(call: ToolCall, session: Session | None = None, *, task_scope=None) ->
         v, spec = check(call, session)
         if spec is not None and v.decision != "BLOCK":
             decision, reason, request_id = task_scope.evaluate(call, v, spec)
-            if decision != "ALLOW":
+            if decision == "BLOCK":
+                v.decision, v.reason, v.explanation = "BLOCK", reason, reason
+                v.approval_id = None
+                v.matched_rules.append("task_scope")
+            elif decision != "ALLOW":
                 v.decision, v.reason, v.explanation = decision, reason, reason
                 v.approval_id = request_id
                 v.matched_rules.append("task_scope")
@@ -305,6 +352,9 @@ def resume_approved(approval_id: str) -> Verdict | None:
     if not item:
         return None
     call, session, v = item
+    consumed = approvals.consume(approval_id, call.args)
+    if not consumed["ok"]:
+        return None
     spec = registry.get(call.tool)
     if spec is not None:
         _execute(call, session, spec, v)

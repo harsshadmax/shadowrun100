@@ -56,14 +56,30 @@ def _flatten(obj, path="") -> list[tuple[str, str]]:
     return []
 
 
+_PLACEHOLDER_MARK = re.compile(r"(?i)(example|placeholder|dummy|sample|your[_-]?key|xxxx)")
+_PLACEHOLDER_STRIP = re.compile(r"(?i)(sk[-_]test[-_]?|pk[-_]test[-_]?|rk[-_]test[-_]?|example|placeholder|dummy|sample|test|fake|1234567890|0123456789|abcdef|[_-])")
+
+
+def _is_placeholder(kind: str, val: str) -> bool:
+    """True only for synthetic documentation tokens (never canaries or high-entropy random suffixes)."""
+    if kind in ("aws-access-key", "private-key", "url-credentials") or "canary" in val.lower():
+        return False
+    if not _PLACEHOLDER_MARK.search(val):
+        return False
+    return len(_PLACEHOLDER_STRIP.sub("", val)) < 12
+
+
 def find_secrets(text: str) -> list[dict]:
     """-> [{kind, start, end, value}] (value is the raw match; callers must redact before storing)."""
     text = text[:MAX_SCAN]
     hits = []
+    covered = []
     for kind, rx in PATTERNS:
         for m in rx.finditer(text):
+            covered.append((m.start(), m.end()))
+            if _is_placeholder(kind, m.group(0)):
+                continue
             hits.append({"kind": kind, "start": m.start(), "end": m.end(), "value": m.group(0)})
-    covered = [(h["start"], h["end"]) for h in hits]
     for m in TOKEN.finditer(text):
         tok = m.group(0)
         if any(a <= m.start() < b for a, b in covered):

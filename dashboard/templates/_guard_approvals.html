@@ -17,5 +17,5 @@
 {% if recent %}<section class="card wide"><div class="card-head"><h2>Recent decisions</h2></div>
 <div class="table-wrap"><table class="gtable"><thead><tr><th>Created</th><th>Tool</th><th>State</th><th>By</th></tr></thead><tbody>
 {% for r in recent %}<tr><td class="mono">{{ r.created_at | hms }}</td><td class="mono">{{ r.tool }}</td>
-<td>{% if r.state == 'approved' %}<span class="chip ok small">approved</span>{% elif r.state == 'pending' %}<span class="chip warn small">pending</span>{% else %}<span class="chip bad small">{{ r.state }}</span>{% endif %}</td>
+<td>{% if r.state in ('approved', 'executed') %}<span class="chip ok small">{{ r.state }}</span>{% elif r.state == 'pending' %}<span class="chip warn small">pending</span>{% else %}<span class="chip bad small">{{ r.state }}</span>{% endif %}</td>
 <td class="small">{{ r.resolved_by or "" }}</td></tr>{% endfor %}</tbody></table></div></section>{% endif %}

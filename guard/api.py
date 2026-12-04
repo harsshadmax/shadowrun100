@@ -130,6 +130,9 @@ def review_intent_demo(run_id: str, body: IntentReviewIn):
 def _verdict_json(v) -> dict:
     d = v.model_dump()
     d["rules"] = sorted(v.rule_ids)
+    if v.decision == "ASK" and v.approval_id:
+        d["review_id"] = v.approval_id
+        d["retry_hint"] = approvals.ask_hint(v.approval_id, mcp=False)
     return d
 
 

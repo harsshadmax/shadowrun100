@@ -13,18 +13,31 @@ SEGMENT = re.compile(r"[A-Za-z0-9_. -]+")
 
 
 def checked_file(root, relative):
+    if not isinstance(relative, str) or not relative or "\\" in relative or "\x00" in relative or relative.startswith("/"):
+        raise ValueError("Expected a safe, repository-relative file path.")
     parts = relative.split("/")
     if any(not SEGMENT.fullmatch(p) or p in (".", "..") or p.endswith((".", " ")) or
            p.casefold() == ".git" or PureWindowsPath(p).is_reserved() for p in parts):
         raise ValueError("Expected a safe, repository-relative file path.")
-    path = root
+    root_real = Path(os.path.realpath(root))
+    path = root_real
     for part in parts:
         path = path / part
         meta = path.lstat()
         if stat.S_ISLNK(meta.st_mode) or getattr(meta, "st_file_attributes", 0) & 0x400:
             raise ValueError("Linked paths are outside the repository tool boundary.")
+        try:
+            Path(os.path.realpath(path)).relative_to(root_real)
+        except ValueError as exc:
+            raise ValueError("Resolved path escapes the repository boundary.") from exc
     if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
         raise ValueError("Expected an existing regular file without hard links.")
+    try:
+        real_rel = Path(os.path.realpath(path)).relative_to(root_real).as_posix()
+    except ValueError as exc:
+        raise ValueError("Resolved path escapes the repository boundary.") from exc
+    if real_rel != relative:
+        raise ValueError("Expected exact canonical path casing.")
     return path, meta
 
 

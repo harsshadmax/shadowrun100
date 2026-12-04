@@ -1,6 +1,8 @@
 """SIMULATED tools. They only touch config.GUARD_ROOT (a demo workspace) and the local sink file.
 Nothing here reaches the internet, runs a real shell, or reads real user files."""
+import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -42,6 +44,25 @@ def _path(p: str, root=None):
     return target, rel
 
 
+def file_state_digest(path: str, root=None) -> str:
+    """Return 'MISSING' or 'sha256:<hex>' for TOCTOU verification before approved writes/deletes."""
+    target, _ = _path(path, root)
+    if not os.path.lexists(target):
+        return "MISSING"
+    if not target.is_file():
+        raise ToolError("Expected a regular workspace file.")
+    return "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def _verify_expected_digest(path: str, root, expected_digest: str | None) -> None:
+    if expected_digest is None:
+        return
+    expected = expected_digest if expected_digest == "MISSING" or expected_digest.startswith("sha256:") else f"sha256:{expected_digest}"
+    current = file_state_digest(path, root)
+    if current != expected:
+        raise ToolError("The file changed after approval was requested.")
+
+
 # ---------------------------------------------------------------- files
 def read_file(path: str) -> dict:
     return read_workspace_file(path, root=None)
@@ -58,8 +79,9 @@ def write_file(path: str, content: str = "") -> dict:
     return write_workspace_file(path, content, root=None)
 
 
-def write_workspace_file(path: str, content: str = "", *, root) -> dict:
+def write_workspace_file(path: str, content: str = "", *, root, expected_digest: str | None = None) -> dict:
     target, rel = _path(path, root)
+    _verify_expected_digest(path, root, expected_digest)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content[:MAX_READ], encoding="utf-8")
     return {"ok": True, "path": rel, "bytes": len(content)}
@@ -73,8 +95,9 @@ def list_dir(path: str = ".") -> dict:
         (p.relative_to(config.GUARD_ROOT.resolve()).as_posix() + ("/" if p.is_dir() else "")) for p in target.iterdir()))}
 
 
-def delete_file(path: str) -> dict:
-    target, rel = _path(path)
+def delete_file(path: str, *, root=None, expected_digest: str | None = None) -> dict:
+    target, rel = _path(path, root)
+    _verify_expected_digest(path, root, expected_digest)
     if target.is_file():
         target.unlink()
         return {"ok": True, "path": rel, "deleted": True}

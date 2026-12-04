@@ -108,6 +108,7 @@ def main(argv=None) -> int:
         db.init_db()
         if not config.GUARD_ROOT.exists():
             registry.reset_workspace()
+        _print(f"Shadow-Run SQLite DB: {db.resolved_db_path()}")
         _print(f"Shadow-Run AI tool guard: http://127.0.0.1:{a.port}/guard")
         uvicorn.run("shadowrun.api:app", host="127.0.0.1", port=a.port, log_level="warning")
         return 0
